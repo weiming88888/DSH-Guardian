@@ -9,12 +9,20 @@ using System.Text;
 
 [assembly: AssemblyTitle("DSH Guardian")]
 [assembly: AssemblyProduct("DSH Guardian")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 internal static class Guardian
 {
     private const string ShortcutName = "DSH Guardian";
+    // The diagnostics shortcut the README, the guide, the technical reference and the
+    // pinned issue all tell users to double-click. It was documented in five places and
+    // created by nothing, so `shortcut` now writes both.
+    private const string DiagnosticsShortcutName = "DSH Guardian \u8BCA\u65AD";
+    // Budget for one interactive child (snapshot, diagnostics, shortcut). Long enough for
+    // a slow pnpm-less snapshot copy, short enough that a stuck child cannot hang the verb
+    // with no output at all -- which is what an unbounded WaitForExit() did.
+    private const int ExecTimeoutMs = 300000;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
@@ -839,7 +847,7 @@ internal static class Guardian
         Say("  dsh-guardian.exe arm         start watching (runs with this window)");
         Say("  dsh-guardian.exe disarm      stop watching");
         Say("  dsh-guardian.exe on | off    same as arm | disarm");
-        Say("  dsh-guardian.exe shortcut    create the desktop shortcut (manual only)");
+        Say("  dsh-guardian.exe shortcut    create both desktop shortcuts (manual only)");
         Say("  dsh-guardian.exe diagnostics collect a diagnostic report (as the shortcut does)");
         Say("  dsh-guardian.exe help | ?    this text");
         Say("");
@@ -990,7 +998,12 @@ internal static class Guardian
         psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + WatchdogPath
             + "\" -DataDir \"" + DataDir + "\" -Silent -AutoRollback -Resident"
             + " -Mode " + modeForFirstRound
-            + " -ParentPid " + Process.GetCurrentProcess().Id;
+            + " -ParentPid " + Process.GetCurrentProcess().Id
+            // PID reuse: without the start time the watcher keeps polling a recycled pid,
+            // keeps finding a process there and never notices that the launcher is gone --
+            // "close the window and it stops" silently stops being true. The GUI arm path
+            // already passes this; the console one did not.
+            + " -ParentStartTicks " + Process.GetCurrentProcess().StartTime.Ticks;
         psi.UseShellExecute = false;
         psi.CreateNoWindow = true;
         psi.WindowStyle = ProcessWindowStyle.Hidden;
@@ -2382,11 +2395,33 @@ internal static class Guardian
             psi.RedirectStandardError = true;
             Process p = Process.Start(psi);
 
+            // Drain both pipes concurrently, then wait with a budget.
+            //
+            // The old order -- stderr to EOF, then stdout, then WaitForExit() -- deadlocks
+            // as soon as the child fills the stdout buffer while the parent is still
+            // waiting for stderr to close: each side blocks on the other forever. Without a
+            // timeout the verb then hung with no output at all. RunRoundBounded documents
+            // the same failure mode and uses the same cure.
+            System.Threading.Tasks.Task<string> errTask =
+                System.Threading.Tasks.Task.Factory.StartNew(delegate { return p.StandardError.ReadToEnd(); });
+            System.Threading.Tasks.Task<string> outTask =
+                System.Threading.Tasks.Task.Factory.StartNew(delegate { return p.StandardOutput.ReadToEnd(); });
+
+            bool exited = p.WaitForExit(ExecTimeoutMs);
+            if (!exited)
+            {
+                try { p.Kill(); } catch { }
+                try { p.WaitForExit(5000); } catch { }
+                Trace("child exceeded " + (ExecTimeoutMs / 1000) + "s and was killed: "
+                    + Path.GetFileName(script) + " " + scriptArgs);
+            }
+
             string err = null;
             string childOut = null;
-            try { err = p.StandardError.ReadToEnd(); } catch { }
-            try { childOut = p.StandardOutput.ReadToEnd(); } catch { }
-            p.WaitForExit();
+            // A grandchild that inherited the pipe keeps these tasks alive after the child
+            // is gone; never block on them without a bound.
+            try { if (errTask.Wait(5000)) { err = errTask.Result; } } catch { }
+            try { if (outTask.Wait(5000)) { childOut = outTask.Result; } } catch { }
 
             string merged = ((childOut ?? "") + (err ?? "")).Trim();
             if (merged.Length > 0)
@@ -2403,7 +2438,12 @@ internal static class Guardian
                 catch { }
             }
             else { LastChildOutput = null; }
-            return p.ExitCode;
+            // A killed child has no meaningful exit code; report the kill instead of
+            // throwing InvalidOperationException out of the verb.
+            int rc = -1;
+            try { rc = p.ExitCode; } catch { }
+            try { p.Dispose(); } catch { }
+            return rc;
         }
         catch (Exception ex)
         {
@@ -2439,7 +2479,8 @@ internal static class Guardian
     // When it IS asked for: write the user's own Desktop shortcut and clear
     // copies from the shared Public Desktop, so no duplicate is left behind.
 
-    // Every "DSH Guardian.lnk" in either Desktop folder.
+    // Every shortcut this program owns ("DSH Guardian.lnk" and the diagnostics copy) in
+    // any Desktop folder.
     private static List<string> ExistingShortcuts()
     {
         List<string> list = new List<string>();
@@ -2449,8 +2490,11 @@ internal static class Guardian
             {
                 if (Directory.Exists(dir))
                 {
-                    string p = Path.Combine(dir, ShortcutName + ".lnk");
-                    if (File.Exists(p) && !list.Contains(p)) list.Add(p);
+                    foreach (string name in new string[] { ShortcutName, DiagnosticsShortcutName })
+                    {
+                        string p = Path.Combine(dir, name + ".lnk");
+                        if (File.Exists(p) && !list.Contains(p)) list.Add(p);
+                    }
                 }
             }
             catch { }
@@ -2508,7 +2552,9 @@ internal static class Guardian
         return "DSH \u5D29\u6E83\u81EA\u52A8\u56DE\u9000\uFF08\u56FE\u5F62\u754C\u9762\uFF09";
     }
 
-    private static void WriteShortcut(string lnk)
+    // lnk is the file to write; shortcutArgs is what the shortcut passes to the target
+    // ("" for the program window, "diagnostics" for the report shortcut).
+    private static void WriteShortcut(string lnk, string shortcutArgs)
     {
         string self = Assembly.GetExecutingAssembly().Location;
         // The desktop shortcut launches the user-facing program, so it points at the GUI
@@ -2559,7 +2605,10 @@ internal static class Guardian
             // one source, so the console build used to stamp the GUI's wording onto a
             // shortcut that actually launches the console -- a label that misdescribes
             // the thing it points at.
-            + " -Description \"" + ShortcutDescription(exe) + "\"";
+            + " -Description \"" + ShortcutDescription(exe) + "\""
+            // Empty for the program shortcut; make-shortcut.ps1 only sets Arguments when
+            // the value is non-empty, so the main shortcut stays argument-free.
+            + (string.IsNullOrEmpty(shortcutArgs) ? "" : " -Arguments \"" + shortcutArgs + "\"");
 
         ProcessStartInfo psi = new ProcessStartInfo();
         psi.FileName = PsExe();
@@ -2593,18 +2642,25 @@ internal static class Guardian
     }
 
     // Explicit "recreate it" request from the menu / CLI: always (re)write the
-    // user's Desktop shortcut and remove duplicates elsewhere.
+    // user's Desktop shortcuts and remove duplicates elsewhere.
+    //
+    // TWO shortcuts, because that is what the documentation has been telling users to
+    // double-click since v1.1.0: the program itself, and 「DSH Guardian 诊断」 which runs
+    // `dsh-guardian.exe diagnostics`. Only the first was ever written, so the diagnostics
+    // shortcut named in README.md, README.zh-CN.md, GUIDE-zh.md, TECHNICAL.md, the console
+    // build's own closing message and the pinned issue never existed on any machine.
     private static void ForceShortcut()
     {
         // Clear copies from the shared Public Desktop first, then write the
-        // user's own shortcut. One pass is enough: WriteShortcut does not add
+        // user's own shortcuts. One pass is enough: WriteShortcut does not add
         // anything to the shared folder.
         foreach (string p in ExistingShortcuts())
         {
             if (!IsUserDesktop(p)) { try { File.Delete(p); } catch { } }
         }
         string user = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        WriteShortcut(Path.Combine(user, ShortcutName + ".lnk"));
+        WriteShortcut(Path.Combine(user, ShortcutName + ".lnk"), "");
+        WriteShortcut(Path.Combine(user, DiagnosticsShortcutName + ".lnk"), "diagnostics");
     }
 
     // WriteIcon() used to live here. It drew a 32x32 blue square with a white "G" and

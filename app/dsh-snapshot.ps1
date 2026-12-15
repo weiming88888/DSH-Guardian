@@ -54,6 +54,10 @@ param(
     [string]$ProfileName = 'desktop',
     [string]$Snapshot = '',
     [string]$Label = '',
+    # Delete-only: remove every snap-* directory instead of naming them one by one.
+    # The variable was already read by the Delete branch while the parameter was
+    # missing, so `-All` failed parameter binding instead of deleting anything.
+    [switch]$All,
     [switch]$DryRun,
     [switch]$Force
 )
@@ -105,8 +109,24 @@ function Resolve-Snapshot {
     # user can act on. A raw Get-Item error ("Cannot find path ...") tells them
     # nothing about what to do next.
     param([string]$Name)
+    # Names arrive from the command line and from the GUI's version list. Anything able
+    # to escape the snapshot root -- a separator, a drive letter, '..' -- is refused here:
+    # Restore, Promote and Verify would otherwise read or copy outside the snapshots
+    # folder, and Delete already refused such leaves while these three did not.
+    if (-not $Name -or $Name -eq '.' -or $Name -eq '..' -or $Name -match '[\\/:]') {
+        throw ("Not a snapshot name: '{0}'. Use -Action List to see the names." -f $Name)
+    }
     $p = Join-Path $SnapshotRoot $Name
-    if (-not (Test-Path -LiteralPath $p -PathType Container)) {
+    try {
+        $fullPath = [System.IO.Path]::GetFullPath($p)
+        $rootPath = [System.IO.Path]::GetFullPath($SnapshotRoot)
+    } catch {
+        throw ("Not a usable snapshot path: '{0}'." -f $Name)
+    }
+    if (-not $fullPath.StartsWith($rootPath.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw ("Not a snapshot inside {0}: '{1}'." -f $SnapshotRoot, $Name)
+    }
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Container)) {
         $avail = @(Get-ChildItem -LiteralPath $SnapshotRoot -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -like 'snap-*' } | Sort-Object Name -Descending |
             ForEach-Object { $_.Name })
@@ -115,7 +135,7 @@ function Resolve-Snapshot {
         }
         throw ("No such snapshot: {0}.`r`nAvailable snapshots (newest first):`r`n  {1}" -f $Name, ($avail -join "`r`n  "))
     }
-    return (Get-Item -LiteralPath $p)
+    return (Get-Item -LiteralPath $fullPath)
 }
 
 function Get-LatestSnapshot {
@@ -128,9 +148,12 @@ function Get-LatestSnapshot {
 switch ($Action) {
 
     'List' {
-        $all = @(Get-ChildItem -LiteralPath $SnapshotRoot -Directory -ErrorAction SilentlyContinue |
+        # Named $snapList, not $all: PowerShell variable names are case-insensitive,
+        # so a local $all silently overwrote the -All switch and the Delete guard
+        # below then threw "Delete needs -Snapshot <name> or -All" no matter what.
+        $snapList = @(Get-ChildItem -LiteralPath $SnapshotRoot -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -like 'snap-*' } | Sort-Object Name -Descending)
-        if ($all.Count -eq 0) {
+        if ($snapList.Count -eq 0) {
             Write-Host 'No snapshots yet. Run -Action Create first.'
             return
         }
@@ -140,10 +163,10 @@ switch ($Action) {
         if (Test-Path -LiteralPath $pf) {
             try { $active = (Get-Content -LiteralPath $pf -Raw -Encoding utf8 | ConvertFrom-Json).snapshot } catch { }
         }
-        Write-Host "Total snapshots: $($all.Count) (newest first)"
+        Write-Host "Total snapshots: $($snapList.Count) (newest first)"
         Write-Host 'Snapshots are KEPT, not overwritten. Only one is the active target.'
         Write-Host ''
-        foreach ($s in $all) {
+        foreach ($s in $snapList) {
             $m = Join-Path $s.FullName 'manifest.json'
             $mark = if ($s.Name -eq $active) { '   <== active rollback target' } else { '' }
             if (Test-Path -LiteralPath $m) {
@@ -172,8 +195,12 @@ switch ($Action) {
         }
 
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $safeLabel = if ($Label) { $Label } else { 'none' }
-        $name = if ($Label) { "snap-$stamp-$Label" } else { "snap-$stamp" }
+        # The label becomes part of a directory name, so it is sanitised instead of
+        # trusted: '..\..\somewhere' used to walk out of the snapshot root, and
+        # characters Explorer or cmd.exe dislike made a snapshot nobody could list.
+        $safeLabel = if ($Label) { ($Label -replace '[^A-Za-z0-9_-]', '-') } else { '' }
+        if ($safeLabel.Length -gt 40) { $safeLabel = $safeLabel.Substring(0, 40) }
+        $name = if ($safeLabel) { "snap-$stamp-$safeLabel" } else { "snap-$stamp" }
         $dest = Join-Path $SnapshotRoot $name
 
         # The stamp has one-second resolution, so two baselines taken inside the
@@ -411,7 +438,10 @@ switch ($Action) {
         #   - if the deleted snapshot is the current rollback target, the pointer is
         #     moved to the newest remaining snapshot, or cleared if none is left --
         #     a dangling pointer would make a later crash unrollbackable
-        if (-not $Snapshot) { throw 'Delete needs -Snapshot <name> or -All. Use -Action List to see the names.' }
+        # Both routes must be accepted here: -Snapshot <name[,name]> or -All.
+        # The guard used to test only -Snapshot, so -All threw before the branch
+        # below could ever read it -- the parameter existed but was unreachable.
+        if (-not $Snapshot -and -not $All) { throw 'Delete needs -Snapshot <name> or -All. Use -Action List to see the names.' }
 
         $pointerFile = Join-Path (Split-Path -Parent $SnapshotRoot) 'last-known-good.json'
         $active = ''

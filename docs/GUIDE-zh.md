@@ -1,4 +1,4 @@
-# 崩溃回退 · 完整使用说明
+# DSH Guardian · 完整使用说明
 
 给 DeepSeek Harness（DSH）**桌面版**用的**崩溃自动回退**工具。
 

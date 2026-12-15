@@ -1,4 +1,4 @@
-# docs 里的图片是怎么来的
+﻿# docs 里的图片是怎么来的
 
 README 和说明文档里的宣传图不是手工截的位图，而是**可复现的渲染结果**：改文案、改截图后重跑渲染即可，
 不需要设计工具，也不会出现"图里的字和文档对不上"。
@@ -27,8 +27,8 @@ README 和说明文档里的宣传图不是手工截的位图，而是**可复�
 | 文件 | 内容 | 被谁引用 |
 |---|---|---|
 | `main-window.png` | 主窗口：三个分区 + 按钮行 | `README.md`、`README.zh-CN.md`、`GUI.md` |
-| `versions.png` | 版本选择对话框 | `GUI.md` |
-| `browser.png` | 数据目录对话框 | `GUI.md` |
+| `versions.png` | 版本选择对话框 | `README.md`、`README.zh-CN.md`、`GUI.md` |
+| `browser.png` | 数据目录对话框 | `README.md`、`README.zh-CN.md`、`GUI.md` |
 
 截图方法：启动程序对应模式（`check` / `picker` / `browser` / `click`），把窗口置顶后抓取，
 **不合成、不修饰**——文档里的图必须和用户看到的一致。

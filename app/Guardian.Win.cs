@@ -27,8 +27,8 @@ using System.Windows.Forms;
 // double-click was the one that could not answer "which version is this". Kept in step
 // with Guardian.exe.cs by hand -- two files, one number, and a mismatch here is how a
 // bug report ends up describing a build nobody can identify.
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.2.0")]
 [assembly: System.Reflection.AssemblyProduct("DSH Guardian")]
 [assembly: System.Reflection.AssemblyTitle("DSH Guardian")]
 
@@ -448,6 +448,46 @@ namespace GuardianGui
             string p = Path.Combine(windir, @"System32\WindowsPowerShell\v1.0\powershell.exe");
             if (File.Exists(p)) { return p; }
             return "powershell.exe";
+        }
+
+        // Windows PowerShell 5.1 writes its stdout/stderr in the console's OEM code page
+        // (936 on Simplified Chinese Windows), not UTF-8. Decoding that stream as UTF-8
+        // turned every Chinese line the scripts print into U+FFFD in the result pane.
+        // Measured with `-Action List` on a Chinese Windows install.
+        private static Encoding ChildOutputEncoding()
+        {
+            try
+            {
+                return Encoding.GetEncoding(
+                    System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+            }
+            catch { return Encoding.Default; }
+        }
+
+        // A stuck child must not freeze the window: the pipes are drained concurrently
+        // (reading them in sequence deadlocks once the child fills a buffer) and the wait
+        // is bounded.
+        private const int ChildTimeoutMs = 300000;
+
+        private static string DrainAndWait(Process p, out string err)
+        {
+            System.Threading.Tasks.Task<string> errTask =
+                System.Threading.Tasks.Task.Factory.StartNew(delegate { return p.StandardError.ReadToEnd(); });
+            System.Threading.Tasks.Task<string> outTask =
+                System.Threading.Tasks.Task.Factory.StartNew(delegate { return p.StandardOutput.ReadToEnd(); });
+
+            bool exited = p.WaitForExit(ChildTimeoutMs);
+            if (!exited)
+            {
+                try { p.Kill(); } catch { }
+                try { p.WaitForExit(5000); } catch { }
+            }
+
+            err = null;
+            string outp = null;
+            try { if (errTask.Wait(5000)) { err = errTask.Result; } } catch { }
+            try { if (outTask.Wait(5000)) { outp = outTask.Result; } } catch { }
+            return outp;
         }
 
         private void BuildUi()
@@ -1701,14 +1741,13 @@ namespace GuardianGui
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = Encoding.UTF8;
-                psi.StandardErrorEncoding = Encoding.UTF8;
+                psi.StandardOutputEncoding = ChildOutputEncoding();
+                psi.StandardErrorEncoding = psi.StandardOutputEncoding;
 
                 Process p = Process.Start(psi);
-                string err = p.StandardError.ReadToEnd();
-                string outp = p.StandardOutput.ReadToEnd();
-                p.WaitForExit();
-                rc = p.ExitCode;
+                string err;
+                string outp = DrainAndWait(p, out err);
+                try { rc = p.ExitCode; } catch { rc = -1; }
 
                 if (outp != null && outp.Trim().Length > 0) { Append(outp.TrimEnd()); }
                 if (err != null && err.Trim().Length > 0) { Append(err.TrimEnd()); }
@@ -1814,7 +1853,12 @@ namespace GuardianGui
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
 
             if (r != DialogResult.Yes) { return; }
-            Disarm();
+            // Only the parent-bound watcher needs stopping here: it dies with this process
+            // anyway. When the user ticked 关窗后继续监视 the dialog just told them it keeps
+            // running -- calling Disarm() there stopped it, which is the exact opposite of
+            // what they were promised (and the reason the message above spells out the two
+            // behaviours separately).
+            if (WatcherIsParentBound) { Disarm(); }
             Close();
         }
 
@@ -1929,16 +1973,17 @@ namespace GuardianGui
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = Encoding.UTF8;
-                psi.StandardErrorEncoding = Encoding.UTF8;
+                psi.StandardOutputEncoding = ChildOutputEncoding();
+                psi.StandardErrorEncoding = psi.StandardOutputEncoding;
                 Process p = Process.Start(psi);
-                string err = p.StandardError.ReadToEnd();
-                string outp = p.StandardOutput.ReadToEnd();
-                p.WaitForExit();
-                log.AppendLine("       snapshot -Action List exit=" + p.ExitCode
+                string err;
+                string outp = DrainAndWait(p, out err);
+                int roundTripRc = -1;
+                try { roundTripRc = p.ExitCode; } catch { }
+                log.AppendLine("       snapshot -Action List exit=" + roundTripRc
                     + " stdout=" + (outp == null ? 0 : outp.Length) + " chars"
                     + " stderr=" + (err == null ? 0 : err.Length) + " chars");
-                check("script round-trip (pipe capture)", p.ExitCode == 0);
+                check("script round-trip (pipe capture)", roundTripRc == 0);
                 if (!string.IsNullOrEmpty(outp))
                 {
                     string first = outp.Replace("\r\n", "\n").Split('\n')[0];

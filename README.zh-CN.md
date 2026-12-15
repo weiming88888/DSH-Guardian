@@ -10,6 +10,11 @@
 
 **Windows** · **DSH 桌面版** · **MIT** · **无计划任务、无开机自启**
 
+> **这不是 DSH 插件包。** 这个仓库发的是一个独立的 Windows 程序——一个 `.exe` 加几个
+> PowerShell 脚本，解压双击就能用。它没有 `package.json`、没有 cordis patch，也不碰任何
+> `@deepseek-ai/*` 的行，所以 `dsh plugin` 和插件市场都没有东西可以装进 profile。
+> 自动扫描"只要仓库提到 DSH 就当插件候选"，那是名字触发的结果，不是清单缺失。
+
 ---
 
 ## 我需要它吗
@@ -59,7 +64,8 @@ DSH 自己没有回退功能：插件直接改 `package.json` 和 `pnpm-lock.yam
 | 什么时候开始监视 | 你点「开关监视」的那一刻 |
 | 什么时候停止 | 再点一次「开关监视」，或者关掉窗口 |
 
-监视器用 `-Resident -ParentPid <本窗口进程号>` 启动：窗口进程一消失，监视器跟着退出，日志里记
+监视器以 `dsh-guardian-console.exe watch-loop` 启动，带 `-ParentPid <本窗口进程号>`（连启动时间一起传，PID 被回收也不会误认）：
+C# 常驻、每轮起一次 `dsh-watchdog.ps1`。窗口进程一消失，监视器跟着退出，日志里记
 `resident: exiting (launcher closed)`。
 
 **想关掉窗口后继续监视？** 勾上操作区右侧的「**关窗后继续监视**」。勾上后监视器**不带** `-ParentPid`
@@ -140,7 +146,7 @@ DSH 自己没有回退功能：插件直接改 `package.json` 和 `pnpm-lock.yam
 | 需要 | 已安装 **DeepSeek Harness 桌面版**并有 `desktop` profile —— **不是**只有命令行的安装 |
 | 平台 | **仅 Windows** |
 | 还有 | Windows PowerShell 5.1（系统自带）。不需要 SDK、不需要安装程序、不写注册表 |
-| 快捷方式 | **不会自动创建**。想要就运行一次 `dsh-guardian.exe shortcut` |
+| 快捷方式 | **不会自动创建**。想要就运行一次 `dsh-guardian.exe shortcut`——它会建**两个**：主程序与「DSH Guardian 诊断」 |
 | 卸载 | 删掉文件夹即可 |
 
 ## 命令行（可选）
@@ -153,7 +159,7 @@ baseline    打基线
 rollback    选版本回退，或只设为目标
 preview     只显示回退计划，什么都不改
 arm / on    开始监视        disarm / off   停止监视
-shortcut    创建桌面快捷方式（仅手动）
+shortcut    创建两个桌面快捷方式（仅手动）
 diagnostics 生成诊断报告
 probe       探测 DSH 端口并报告
 help        用法
@@ -195,8 +201,8 @@ data\                           运行时生成，不随包分发
   snapshots\   console\   诊断报告\   以及状态与日志文件
 ```
 
-发布包（418 KB）只含 `app\` 和 `docs\`。`data\` 里有你本机的路径和插件清单，所以被 git 忽略。
-宣传图及其 HTML 渲染源留在仓库里，但不进压缩包。
+发布包（500 KB 以内）只含 `app\` 和 `docs\`。`data\` 里有你本机的路径和插件清单，所以被 git 忽略。
+两张宣传图（`hero.png`、`social-preview.png`）及其 HTML 渲染源留在仓库里，不进压缩包。
 
 ## 重新编译
 
@@ -212,8 +218,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "app\build.ps1"
   `data\port.txt` 里上次成功探测的缓存（崩溃后 DSH 已经不在了，靠它续上）→ 3080。
   假设一个端口会让它把没崩的 DSH 判成崩溃，再去"救"一个好好的 DSH。
 - **监视只在窗口开着时有效。** 这是"平时不运行"的必然代价，两者不可兼得。
-- 探测方式是 **TCP 连接**（默认 3 秒超时），不是 HTTP 请求；只能判断"端口是否响应"，
-  看不出进程内部的偶发错误。
+- 存活探测方式是 **TCP 连接**（默认 3 秒超时），只能判断"端口是否响应"，看不出进程内部的偶发错误。
+  挑选探测哪个端口时会对候选端口各发一次 `GET /`，用来区分 Web UI（401/200）与内部 API（404），
+  这样端口认错也不会变成反复重启。
 - 只写上面那六个配置文件。**不读**你的会话与凭据，也**不删** `node_modules`
   （只按恢复后的版本重新对齐）。
 - `dsh plugin --profile <名字> install` 会被 DSH CLI 拒绝（该 profile 由 Electron 应用独占管理），

@@ -297,12 +297,26 @@ DSH 的 stderr 在哪、以及三条人工排查命令。**这行的级别是 `[
 ```json
 {"ts":"…","kind":"CRASH-LOOP-PROVEN", …}
 {"ts":"…","kind":"ROLLBACK", …}
+{"ts":"…","kind":"ROLLBACK-WITHHELD","reason":"dsh processes alive, port silent","port":3080,"processCount":7}
 {"ts":"…","kind":"CONFIG-CHANGED","previous":"…"}
 {"ts":"…","kind":"START-FAILED","error":"…"}
 {"ts":"…","kind":"ROLLBACK-IMPOSSIBLE","reason":"no known-good snapshot pointer"}
 ```
 
 `kind` 就是事件类型。**想快速回答"这台机器上到底回退过几次"，数 `"kind":"ROLLBACK"` 的行即可。**
+
+`ROLLBACK-WITHHELD` 表示"该回退但不是崩溃"：探测端口没应答，可 DSH 进程还活着——那更像端口不对，而不是配置坏了。
+这种情况下程序**不启动第二个实例、也不改配置文件**，只记一条事件，日志里对应的文案是：
+
+```
+Auto-rollback withheld: N DSH process(es) are alive while port P does not answer.
+```
+
+同理，探测失败但进程仍在时，重启也会被拦下：
+
+```
+Not launching: N DSH process(es) are already running while port P does not answer.
+```
 
 ---
 

@@ -411,4 +411,8 @@ try {
     Write-Host ''
 } catch {
     Write-Host ((T 'L_writefail') + ': ' + $_.Exception.Message)
+    # A report that was never written is a failure, not a success with one sad line:
+    # launch-diagnostics.cmd decides whether to keep the window open from ERRORLEVEL, so
+    # exiting 0 here closed the window on the one run whose output the user needed.
+    exit 1
 }

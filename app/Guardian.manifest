@@ -16,7 +16,10 @@
   manifest invalid and Windows then refuses to start the executable outright.
 -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.0.0.0" name="DSH.Guardian" type="win32" />
+  <!-- Keep this in step with the AssemblyVersion in Guardian.exe.cs / Guardian.Win.cs
+       (both 1.2.0.0 since v1.2.0). It said 1.0.0.0 while the product was at 1.2.0,
+       so anything reading the manifest got a version two releases behind. -->
+  <assemblyIdentity version="1.2.2.0" name="DSH.Guardian" type="win32" />
 
   <!-- Explicit, not implied.
 

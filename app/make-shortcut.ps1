@@ -1,4 +1,4 @@
-# Creates one desktop shortcut.
+﻿# Creates one desktop shortcut.
 #
 # Why this is a separate script instead of C# code in the exe:
 #
@@ -14,9 +14,12 @@
 # file and the exe calls this one by path -- no code is generated inside another
 # language, which is what made the old .cmd/.vbs launchers so fragile.
 #
-# Pure ASCII on purpose: Windows PowerShell 5.1 decodes a script without a BOM using
-# the ANSI code page, so non-ASCII here would corrupt. The Chinese labels arrive as
-# parameters, already escaped by the caller.
+# This file is saved as UTF-8 WITH a BOM, and must stay that way: Windows
+# PowerShell 5.1 decodes a script without a BOM using the ANSI code page, and the
+# Chinese integrity label matched below in the whoami.exe check turned into
+# mojibake ("强制标签" read back as "寮哄埗鏍囩"), so the localized pattern never
+# matched. Everything else here is ASCII; the BOM exists for that one pattern.
+# Shortcut labels still arrive as parameters, escaped by the caller.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Lnk,

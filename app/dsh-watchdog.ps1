@@ -272,7 +272,20 @@ function Write-Event {
 
 function Get-GuardState {
     if (Test-Path -LiteralPath $stateFile) {
-        try { return (Get-Content -LiteralPath $stateFile -Raw -Encoding utf8 | ConvertFrom-Json) } catch { }
+        try { return (Get-Content -LiteralPath $stateFile -Raw -Encoding utf8 | ConvertFrom-Json) } catch {
+            # Unparseable state used to be swallowed: the round then wrote a fresh
+            # state over it and the rollback history (autoRollbacks,
+            # configFingerprintAtRollback) vanished without a trace, so the
+            # "never roll back the same configuration twice" guard could be
+            # defeated by a single truncated write. Keep the damaged file and say
+            # so; recovery stays automatic, it just stops being silent.
+            try {
+                $keep = '{0}.corrupt-{1}' -f $stateFile, (Get-Date -Format 'yyyyMMdd-HHmmss')
+                Move-Item -LiteralPath $stateFile -Destination $keep -Force -ErrorAction Stop
+                Write-Log ("state.json was not valid JSON; kept as {0} and starting a fresh one" -f (Split-Path -Leaf $keep)) 'WARN'
+                Write-Event -Kind 'STATE-CORRUPT' -Fields @{ kept = (Split-Path -Leaf $keep); error = $_.Exception.Message }
+            } catch { }
+        }
     }
     return $null
 }
@@ -298,6 +311,55 @@ function Test-PortAlive {
     }
 }
 
+# Does this loopback port answer HTTP, and with what status? The web UI and DSH's
+# internal API both speak HTTP, so "answers HTTP" alone does not separate them: measured
+# on this machine, the internal API port (9230) returns 404 for `/` while the web UI port
+# (56167) returns 401 until the session is authenticated. The status code is the signal.
+#
+# The port numbers carry no meaning on their own. This file used to pick the LOWEST
+# listening port of the DSH processes, on the stated premise that "the app's IPC/dev
+# ports are ephemeral high numbers". Measured, that premise is inverted: IPC is 9230 and
+# the web UI is 56167, so the lowest port was the IPC one -- and when it closed first the
+# watcher declared a healthy DSH unhealthy and tried to "fix" it with a second instance.
+function Get-HttpStatusCode {
+    param([int]$TargetPort, [int]$TimeoutMs = 700)
+    if ($TargetPort -le 0) { return 0 }
+    $client = $null
+    try {
+        $client = New-Object System.Net.Sockets.TcpClient
+        $iar = $client.BeginConnect('127.0.0.1', $TargetPort, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne($TimeoutMs)) { return 0 }
+        $client.EndConnect($iar)
+        $stream = $client.GetStream()
+        $stream.ReadTimeout = $TimeoutMs
+        $req = [System.Text.Encoding]::ASCII.GetBytes("GET / HTTP/1.0`r`nHost: 127.0.0.1`r`n`r`n")
+        $stream.Write($req, 0, $req.Length)
+        # Read until the status line is complete. A single 16-byte Read was enough in
+        # practice on loopback, but a response split across two TCP segments would come
+        # back as "HTTP/1.1" (or nothing) and silently classify a real UI port as 0.
+        $head = ''
+        $buf = New-Object byte[] 64
+        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+        while ($head.Length -lt 128 -and $head.IndexOf("`n") -lt 0 -and [DateTime]::UtcNow -lt $deadline) {
+            try { $n = $stream.Read($buf, 0, $buf.Length) } catch { break }
+            if ($n -le 0) { break }
+            $head += [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+        }
+        if (-not $head.StartsWith('HTTP/')) { return 0 }
+        # "HTTP/1.1 404 Not Found" -> 404
+        $space = $head.IndexOf(' ')
+        if ($space -lt 0) { return 0 }
+        $rest = $head.Substring($space + 1).Trim()
+        $status = 0
+        if ([int]::TryParse(($rest -split '\s+')[0], [ref]$status)) { return $status }
+        return 0
+    } catch {
+        return 0
+    } finally {
+        try { if ($client) { $client.Close() } } catch { }
+    }
+}
+
 # ------------------------------------------------------------- port detection
 # Why auto-detect: DSH's own default is 3080, but the port actually in use is
 # whatever the running app chose -- this machine runs 19387, set outside the
@@ -316,38 +378,46 @@ function Test-PortAlive {
 function Get-DshListeningPort {
     param([string[]]$Patterns)
     $pids = @()
+
+    # Process NAME first, command line only as a fallback.
+    #
+    # The order used to be the other way round, and a command-line match is far too
+    # loose to lead: measured on this machine, the "dsh" pattern matched a python
+    # gateway whose install path is D:\DSH-Spicy\... , that gateway listens on its own
+    # HTTP port, and the web-UI preference below then picked IT -- so the probe watched
+    # a Qwen gateway while claiming to watch DSH. A process name is what the OS
+    # actually knows; a command line is text that every tool on the box can contain.
     try {
-        $rows = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
-            $cl = $_.CommandLine
-            if (-not $cl) { return $false }
-            if ($cl -like "*$script:SelfPath*") { return $false }
-            if ($cl -like '*dsh-watchdog.ps1*') { return $false }
-            if ($cl -like '*dsh-snapshot.ps1*') { return $false }
-            foreach ($p in $Patterns) { if ($cl -like "*$p*") { return $true } }
+        $pids = @(Get-Process -ErrorAction Stop | Where-Object {
+            $n = $_.ProcessName
+            if (-not $n) { return $false }
+            # This program's own processes are named dsh-guardian / dsh-guardian-console,
+            # which contains the "dsh" pattern. Counting them as DSH would make "a DSH
+            # process is alive" permanently true whenever Guardian itself is open -- and
+            # that now gates both the relaunch and the auto-rollback guard.
+            if ($n -like '*dsh-guardian*') { return $false }
+            foreach ($p in $Patterns) { if ($n -like "*$p*") { return $true } }
             return $false
-        }
-        if ($rows) { $pids = @($rows | ForEach-Object { $_.ProcessId }) }
+        } | ForEach-Object { $_.Id })
     } catch { }
 
     if ($pids.Count -eq 0) {
-        # Fall back to matching process NAMES, for the case where CommandLine is not
-        # readable (it needs rights that a scheduled task may not have).
-        #
-        # This used to hardcode Get-Process -Name 'DeepSeek Harness'. Two problems,
-        # both found by the sandbox QC:
-        #   1. it ignored -Patterns entirely, so a caller asking for a different
-        #      process still got DSH's port -- -ProcessMatch silently did nothing on
-        #      this path, which made the cached/default port levels unreachable;
-        #   2. it was one more product name written into the code as a literal.
-        # Matching $Patterns against the process name keeps the intent and honours the
-        # parameter.
+        # Widened fallback for installs whose process name differs from the pattern but
+        # whose command line names DSH (this is also what runs when CommandLine is not
+        # readable). Still excludes this watcher and its sibling scripts: their command
+        # lines contain the script path, so a naive substring match would report a live
+        # DSH that does not exist.
         try {
-            $pids = @(Get-Process -ErrorAction Stop | Where-Object {
-                $n = $_.ProcessName
-                if (-not $n) { return $false }
-                foreach ($p in $Patterns) { if ($n -like "*$p*") { return $true } }
+            $rows = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+                $cl = $_.CommandLine
+                if (-not $cl) { return $false }
+                if ($cl -like "*$script:SelfPath*") { return $false }
+                if ($cl -like '*dsh-watchdog.ps1*') { return $false }
+                if ($cl -like '*dsh-snapshot.ps1*') { return $false }
+                foreach ($p in $Patterns) { if ($cl -like "*$p*") { return $true } }
                 return $false
-            } | ForEach-Object { $_.Id })
+            }
+            if ($rows) { $pids = @($rows | ForEach-Object { $_.ProcessId }) }
         } catch { }
     }
     if ($pids.Count -eq 0) { return 0 }
@@ -363,13 +433,24 @@ function Get-DshListeningPort {
     # 12x faster (56 ms vs 690 ms for the pair of calls it replaces).
     $mine = Get-ListenersByPid -Pids $pids
     $web = @($mine | Where-Object { $_.IP -in @('127.0.0.1', '0.0.0.0', '::', '::1') })
-    if ($web.Count -gt 0) {
-        # Lowest wins: the app's IPC/dev ports are ephemeral high numbers,
-        # and the web UI is the one the user configured.
-        return [int](($web | Measure-Object -Property Port -Minimum).Minimum)
-    }
-    if ($mine.Count -gt 0) { return [int](($mine | Measure-Object -Property Port -Minimum).Minimum) }
-    return 0
+    $pool = if ($web.Count -gt 0) { $web } else { $mine }
+    if ($pool.Count -eq 0) { return 0 }
+
+    # Prefer the port that looks like the web UI: it answers HTTP with a status other
+    # than 404 (401 until the session authenticates). The internal API answers 404 for
+    # `/`, so a plain "is this HTTP" test could not tell them apart. Any listening port
+    # remains a valid fallback, because a socket that answers at all proves DSH is up.
+    # At most three ports are probed: each probe can cost a 700 ms timeout, and this runs
+    # every round. The lowest ports are probed first only to keep the set stable; the
+    # winner is still decided by the status code, not by the order.
+    $candidates = @($pool | Sort-Object -Property Port | Select-Object -First 3)
+    $probed = @($candidates | ForEach-Object {
+        [pscustomobject]@{ Port = $_.Port; Status = (Get-HttpStatusCode -TargetPort $_.Port) }
+    })
+    $ui = @($probed | Where-Object { $_.Status -gt 0 -and $_.Status -ne 404 })
+    $http = @($probed | Where-Object { $_.Status -gt 0 })
+    $pick = if ($ui.Count -gt 0) { $ui } elseif ($http.Count -gt 0) { $http } else { $pool }
+    return [int](($pick | Measure-Object -Property Port -Minimum).Minimum)
 }
 
 # Listening TCP endpoints owned by the given pids, via netstat -ano.
@@ -443,13 +524,33 @@ function Resolve-DshPort {
     return [pscustomobject]@{ Port = $script:DshDocumentedDefaultPort; Source = 'default' }
 }
 
-# Process forensics. Win32_Process CommandLine is denied on this machine, so this
-# degrades to Get-Process name matching. Forensics only; liveness is the port probe.
+# Process forensics. Name matching first, command line only when no name matches.
+#
+# Name first for the same measured reason as Get-DshListeningPort: the "dsh" pattern
+# matches any command line containing it, and on this machine that included a python
+# gateway installed under D:\DSH-Spicy\ -- so the reported "matching process(es)" count
+# was inflated by processes that have nothing to do with DSH.
+#
 # The returned object carries a Degraded flag: in degraded mode the process count
-# cannot be trusted (the watchdog's own powershell command line contains "dsh"),
-# so callers must not use it as a liveness signal.
+# cannot be trusted as a liveness signal, so callers treat it as forensic only.
 function Get-DshProcesses {
     param([string[]]$Patterns)
+    $byName = @()
+    try {
+        $byName = @(Get-Process -ErrorAction Stop | Where-Object {
+            $n = $_.ProcessName
+            if (-not $n) { return $false }
+            # Never count Guardian's own binaries: "dsh-guardian" contains the "dsh"
+            # pattern, and the process count now gates the relaunch and rollback guards.
+            if ($n -like '*dsh-guardian*') { return $false }
+            foreach ($p in $Patterns) { if ($n -like "*$p*") { return $true } }
+            return $false
+        } | Select-Object @{n = 'ProcessId'; e = { $_.Id } }, @{n = 'Name'; e = { $_.ProcessName } }, @{n = 'CommandLine'; e = { '(name match)' } })
+    } catch { }
+    if ($byName.Count -gt 0) {
+        return [pscustomobject]@{ Processes = $byName; Degraded = $false }
+    }
+
     try {
         $rows = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
             $cl = $_.CommandLine
@@ -605,10 +706,27 @@ function Start-Captured {
         [hashtable]$Environment = $null
     )
 
-    $proc = Start-Process -FilePath $FilePath -ArgumentList $Arguments `
-        -WindowStyle Hidden -PassThru `
-        -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog `
-        -WorkingDirectory $(if ($WorkingDirectory) { $WorkingDirectory } else { (Get-Location).Path })
+    # -ArgumentList must be OMITTED when there are no arguments. On Windows
+    # PowerShell 5.1 an empty array is treated as "not bound", so
+    # `-ArgumentList @()` fails parameter validation before Start-Process ever
+    # runs:
+    #   Cannot validate argument on parameter 'ArgumentList'. The argument is
+    #   null or empty...
+    # A shortcut whose target is a bare exe with no arguments hits exactly that
+    # path, and the whole launch then fails with START-FAILED while the port
+    # never binds -- which the round afterwards reports as a crash. Splatting is
+    # what lets the parameter be absent instead of empty.
+    $startArgs = @{
+        FilePath         = $FilePath
+        WindowStyle      = 'Hidden'
+        PassThru         = $true
+        RedirectStandardOutput = $OutLog
+        RedirectStandardError  = $ErrLog
+        WorkingDirectory = $(if ($WorkingDirectory) { $WorkingDirectory } else { (Get-Location).Path })
+    }
+    if ($Arguments) { $startArgs['ArgumentList'] = $Arguments }
+
+    $proc = Start-Process @startArgs
 
     if ($Environment) {
         # Start-Process cannot set per-process environment variables on 5.1, so a
@@ -965,10 +1083,27 @@ function Invoke-AutoRollback {
 # and lives only as long as that window.
 
 # ------------------------------------------------------------------ single round
+# Documented in GUI.md, GUIDE-zh.md and LOG.md: the round interval has to exceed the
+# boot window, or a launch can never age past it between two rounds and a crash loop
+# stays unprovable. Nothing checked it. Only an EXPLICIT value is checked on purpose:
+# the shipped defaults (55 s interval, 90 s window) are what every release was measured
+# with, so warning about them would fill the log with noise about a working setup.
+if ($PSBoundParameters.ContainsKey('IntervalSeconds') -and $IntervalSeconds -le $BootWindowSeconds) {
+    Write-Log ("round interval {0}s does not exceed the boot window {1}s: a launch cannot age past the window between two rounds, so a crash loop may never be proven. Raise -IntervalSeconds or lower -BootWindowSeconds." -f $IntervalSeconds, $BootWindowSeconds) 'WARN'
+}
+
 # Resident gate. -Resident turns this script into the long-lived watcher. It is
 # only honoured when armed AND when a live parent asked for it, so nothing can be
 # left running after the window that started it is gone.
-$residentWanted = ($Resident -and $effectiveMode -eq 'auto' -and -not $Pause -and -not $Resume)
+#
+# The parent requirement is enforced, not merely described: with no -ParentPid there
+# is nothing to watch for, so the process would keep probing for up to
+# -MaxResidentMinutes after the window that asked for it had closed -- the one state
+# README, GUIDE-zh and the pinned issue all promise cannot happen.
+if ($Resident -and $ParentPid -le 0) {
+    Write-Log 'resident: -Resident needs -ParentPid; staying single-round' 'WARN'
+}
+$residentWanted = ($Resident -and $ParentPid -gt 0 -and $effectiveMode -eq 'auto' -and -not $Pause -and -not $Resume)
 if ($Resident -and -not $residentWanted) {
     Write-Log 'resident: not armed, staying single-round' 'INFO'
 }
@@ -1186,6 +1321,13 @@ if ($alive) {
     $budgetExhausted = ([int]$state.failStreak -ge $BootRetryBudget)
     $crashLoopProven = (($state.shortLivedStarts -ge $CrashLoopThreshold) -or $budgetExhausted)
 
+    # Alive process + silent port is a port problem, not a crash: a real crash loop loses
+    # its process on every attempt. Used by both the relaunch guard further down and the
+    # auto-rollback guard below, so the two can never disagree about what this is.
+    # Degraded process information is not allowed to make this call (the count is not a
+    # liveness signal there).
+    $portSuspicious = ((-not $procsDegraded) -and (@($procs).Count -gt 0))
+
     # A rollback was already tried for this exact configuration and DSH is still
     # down, so this configuration is known-bad. Reported once per configuration
     # (see the signature check below), not once per round.
@@ -1240,7 +1382,19 @@ if ($alive) {
         Write-Log ('    3) powershell -File "{0}" -Action Restore -DryRun' -f $snapshotScript) $logLevel
         $state.lastNotifiedCrashLoop = $true
 
-        if ($canAutoRollback) {
+        if ($canAutoRollback -and $portSuspicious) {
+            # Processes are alive, the port is not answering. That combination is not a
+            # crash -- a real crash loop loses its process every time -- so rolling the
+            # configuration back would restore a profile that was never broken. Report
+            # it once per configuration instead of touching anything.
+            $suspSig = 'port-suspect|' + $fpJson + '|' + $Port
+            if ((Get-Prop $state 'portSuspectSig') -ne $suspSig) {
+                Set-Prop $state 'portSuspectSig' $suspSig
+                Write-Log ("Auto-rollback withheld: {0} DSH process(es) are alive while port {1} does not answer. That looks like a port problem, not a crash; rolling back would replace a healthy configuration." -f $procs.Count, $Port) 'ALERT'
+                Write-Log ("  Pin the port (or restart DSH) and re-check: powershell -File ""{0}"" -Port <port>" -f $script:SelfPath) 'ALERT'
+            }
+            Write-Event -Kind 'ROLLBACK-WITHHELD' -Fields @{ reason = 'dsh processes alive, port silent'; port = $Port; processCount = $procs.Count }
+        } elseif ($canAutoRollback) {
             $pointer = Get-LastKnownGood
             if (-not $pointer) {
                 Write-Log '  Auto-rollback requested but no known-good snapshot pointer exists.' 'ALERT'
@@ -1302,6 +1456,20 @@ if ($alive) {
             Set-Prop $state 'relaunchStopped' $true
             Write-Log '  Relaunching stopped: the rollback did not help, so another restart cannot either.' 'ALERT'
             Write-Log ("  Fix the cause, then re-arm with: {0} arm" -f (Join-Path $BaseDir 'dsh-guardian.exe')) 'ALERT'
+        }
+    } elseif ($portSuspicious) {
+        # A DSH process is alive while its port is not answering. Launching another
+        # instance cannot fix that, and it is the worst possible outcome for a tool whose
+        # job is to keep DSH usable: measured 23:39:01, the watcher had been pointed at
+        # the documented default port (3080) while a healthy DSH listened elsewhere, so
+        # it declared "failure #1" and started a second DSH on top of the running one.
+        # Report it once per configuration and let the failure accounting continue -- a
+        # port that never answers still escalates to the crash-loop verdict on its own.
+        $holderSig = 'holder|' + $fpJson + '|' + $procs.Count
+        if ((Get-Prop $state 'noLaunchSig') -ne $holderSig) {
+            Set-Prop $state 'noLaunchSig' $holderSig
+            Write-Log ("Not launching: {0} DSH process(es) are already running while port {1} does not answer. A second instance would not fix a wrong port." -f $procs.Count, $Port) 'WARN'
+            Write-Log ("  If DSH is up on a port this watcher cannot detect, pin it: powershell -File ""{0}"" -Port <port>" -f $script:SelfPath) 'WARN'
         }
     } else {
         Set-Prop $state 'relaunchStopped' $false

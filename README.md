@@ -12,6 +12,12 @@ last known-good configuration back, reconciles the dependencies and relaunches D
 
 **Windows** · **DeepSeek Harness Desktop** · **MIT** · **no scheduled task, no autostart**
 
+> **Not a DSH plugin bundle.** This repository ships a standalone Windows program — an
+> `.exe` plus PowerShell scripts that you unzip and run. It has no `package.json`, no
+> cordis patch and touches no `@deepseek-ai/*` row, so there is nothing for `dsh plugin`
+> or a marketplace to install into a profile. Automated scans that flag every repository
+> mentioning DSH are reacting to the name, not to a missing manifest.
+
 ---
 
 ## Is this for you?
@@ -68,8 +74,10 @@ The **default** behaviour, not a preference:
 | Watching starts | when you click 开关监视 |
 | Watching stops | when you click 开关监视 again, or close the window |
 
-The watcher is started with `-Resident -ParentPid <this window's pid>`: when the
-window's process goes away the watcher exits too, and the log records
+The watcher is started as `dsh-guardian-console.exe watch-loop` with `-ParentPid <this
+window's pid>` (and its start time, so a recycled PID cannot keep it alive) -- the
+resident part is C#, and each round runs `dsh-watchdog.ps1` once. When the window's
+process goes away the watcher exits too, and the log records
 `resident: exiting (launcher closed)`.
 
 **So closing the window stops monitoring** — it never keeps running behind your back.
@@ -119,7 +127,7 @@ A launch is not counted as short-lived until the whole `-BootWindowSeconds` wind
 (default 90 s) has passed — a slow but healthy boot must not be mistaken for a crash.
 So a DSH that dies instantly still logs `DSH starting` for that window, and the
 rollback fires one round after it. The watcher writes
-`still inside the boot window: no verdict yet` every 30 s, so it never looks hung.
+`Still inside the boot window: no verdict yet.` every 30 s, so it never looks hung.
 
 Lower `-BootWindowSeconds` (e.g. `10`) if that is too slow for you. It is safe as
 long as your DSH never legitimately needs longer than that to bind its port.
@@ -162,7 +170,7 @@ is written the current configuration is copied to
 | Requires | **DeepSeek Harness Desktop** installed, with a `desktop` profile — not a CLI-only install |
 | Platform | **Windows** |
 | Also | Windows PowerShell 5.1 (ships with Windows). No SDK, no installer, no registry writes |
-| Shortcut | **not created automatically.** Run `dsh-guardian.exe shortcut` once if you want one |
+| Shortcut | **not created automatically.** Run `dsh-guardian.exe shortcut` once if you want one — it writes both the program shortcut and 「DSH Guardian 诊断」 |
 | Uninstall | delete the folder |
 
 ## Command line (optional)
@@ -175,7 +183,7 @@ baseline     mark the current state as a good baseline
 rollback     pick a version, then roll back or set the target
 preview      show the rollback plan, writes nothing
 arm / on     start watching          disarm / off   stop watching
-shortcut     create the desktop shortcut (manual only)
+shortcut     create both desktop shortcuts (manual only)
 diagnostics  collect a diagnostic report
 probe        probe the DSH port and report
 help         usage
@@ -220,9 +228,10 @@ data\                           created at runtime, never shipped
   snapshots\   console\   诊断报告\   plus the state and log files
 ```
 
-The release ZIP (418 KB) contains `app\` and `docs\` only. `data\` holds your local
-paths and plugin list, which is why it is git-ignored. Promotional art and its HTML
-render sources stay in the repository but are left out of the ZIP.
+The release ZIP (under 500 KB) contains `app\` and `docs\` only. `data\` holds your local
+paths and plugin list, which is why it is git-ignored. The two promotional images
+(`hero.png`, `social-preview.png`) and the HTML render sources behind them stay in the
+repository and are left out of the ZIP.
 
 ## Rebuilding
 
@@ -241,8 +250,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "app\build.ps1"
   "recover" a perfectly healthy DSH.
 - **Watching only runs while the window is open.** That is the price of "nothing runs
   unless I open it"; the two cannot both be satisfied.
-- The probe is a **TCP connect** to `127.0.0.1:<port>` (default 3 s), not an HTTP
-  request. The granularity is "is the port answering", not in-process transient errors.
+- The liveness probe is a **TCP connect** to `127.0.0.1:<port>` (default 3 s): the
+  granularity is "is the port answering", not in-process transient errors. Choosing
+  *which* port to probe sends one `GET /` per candidate to tell the web UI (401/200)
+  from the internal API (404), so a misdetected port does not become a restart loop.
 - Only the six configuration files above are ever written. Your sessions and
   credentials are never read, and `node_modules` is never deleted — only reconciled.
 - `dsh plugin --profile <name> install` is rejected for an Electron-managed profile,
